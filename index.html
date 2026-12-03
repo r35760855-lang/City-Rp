@@ -1,0 +1,113 @@
+<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>City RP — прототип</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#111;font-family:system-ui,sans-serif;color:#fff}
+#hud{position:fixed;top:8px;left:8px;background:#0008;padding:6px 10px;border-radius:8px;font-size:14px}
+#log{position:fixed;left:8px;bottom:46px;width:min(420px,90vw);font-size:13px;text-shadow:0 0 3px #000}
+#chat{position:fixed;left:8px;bottom:8px;width:min(420px,90vw);padding:6px;border-radius:6px;border:0;display:none}
+#help{position:fixed;top:8px;right:8px;background:#0008;padding:6px 10px;border-radius:8px;font-size:12px}
+#joy{position:fixed;left:24px;bottom:90px;width:110px;height:110px;border-radius:50%;background:#fff2;touch-action:none}
+#knob{position:absolute;left:35px;top:35px;width:40px;height:40px;border-radius:50%;background:#fff6}
+</style></head><body>
+<div id="hud">₽ <b id="money">0</b> · онлайн <b id="online">1</b> · <span id="st">подключение…</span></div>
+<div id="help">WASD — ходьба · Shift — бег<br>ЛКМ-drag — камера · Enter — чат</div>
+<div id="log"></div><input id="chat" maxlength="120" placeholder="Сообщение…">
+<div id="joy"><div id="knob"></div></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+const $=id=>document.getElementById(id), R=(a,b)=>a+Math.random()*(b-a);
+// ---------- сцена ----------
+const scene=new THREE.Scene(); scene.background=new THREE.Color(0x9ec9ff); scene.fog=new THREE.Fog(0x9ec9ff,60,260);
+const cam=new THREE.PerspectiveCamera(65,innerWidth/innerHeight,.1,500);
+const rend=new THREE.WebGLRenderer({antialias:true}); rend.setSize(innerWidth,innerHeight); rend.setPixelRatio(Math.min(devicePixelRatio,2)); rend.shadowMap.enabled=true;
+document.body.prepend(rend.domElement);
+scene.add(new THREE.HemisphereLight(0xffffff,0x445566,.8));
+const sun=new THREE.DirectionalLight(0xffffff,.8); sun.position.set(80,120,40); sun.castShadow=true;
+Object.assign(sun.shadow.camera,{left:-60,right:60,top:60,bottom:-60,far:300}); scene.add(sun,sun.target);
+const ground=new THREE.Mesh(new THREE.PlaneGeometry(400,400),new THREE.MeshLambertMaterial({color:0x4a5a3a})); ground.rotation.x=-Math.PI/2; ground.receiveShadow=true; scene.add(ground);
+const roadM=new THREE.MeshLambertMaterial({color:0x2b2b2f});
+for(let k=-4;k<=4;k++){ for(const r of [0,1]){ const m=new THREE.Mesh(new THREE.PlaneGeometry(r?340:12,r?12:340),roadM); m.rotation.x=-Math.PI/2; m.position.set(r?0:k*40,.02,r?k*40:0); m.receiveShadow=true; scene.add(m);} }
+// город: по зданию в каждом квартале (детерминированный генератор)
+let seed=7; const rs=()=>(seed=(seed*16807)%2147483647)/2147483647;
+const boxes=[];
+for(let i=-4;i<4;i++)for(let j=-4;j<4;j++){
+  const w=10+rs()*4,d=10+rs()*4,h=8+rs()*34,cx=(i+.5)*40,cz=(j+.5)*40;
+  const col=new THREE.Color().setHSL(.08+rs()*.1,.15+rs()*.2,.45+rs()*.2);
+  const b=new THREE.Mesh(new THREE.BoxGeometry(w*2,h,d*2),new THREE.MeshLambertMaterial({color:col}));
+  b.position.set(cx,h/2,cz); b.castShadow=b.receiveShadow=true; scene.add(b); boxes.push({x:cx,z:cz,w,d});
+  for(let y=3;y<h-1;y+=4)for(const s of [-1,1]){ const win=new THREE.Mesh(new THREE.PlaneGeometry(w*1.6,1.2),new THREE.MeshBasicMaterial({color:0xffe9a0}));
+    win.position.set(cx,y,cz+s*(d+.05)); if(s<0)win.rotation.y=Math.PI; scene.add(win); }
+}
+// ---------- персонажи ----------
+function label(text){const c=document.createElement('canvas');c.width=256;c.height=64;const g=c.getContext('2d');
+  g.font='bold 30px sans-serif';g.textAlign='center';g.fillStyle='#0009';g.fillRect(0,8,256,48);g.fillStyle='#fff';g.fillText(text,128,43);
+  const s=new THREE.Sprite(new THREE.SpriteMaterial({map:new THREE.CanvasTexture(c),depthTest:false}));s.scale.set(3,.75,1);s.position.y=2.6;return s;}
+function makeChar(color,name){
+  const g=new THREE.Group(), m=c=>new THREE.MeshLambertMaterial({color:c});
+  const body=new THREE.Mesh(new THREE.BoxGeometry(.9,1.1,.5),m(color)); body.position.y=1.2;
+  const head=new THREE.Mesh(new THREE.BoxGeometry(.5,.5,.5),m(0xf1c9a5)); head.position.y=2.0;
+  const l1=new THREE.Mesh(new THREE.BoxGeometry(.35,.7,.4),m(0x223355)); l1.position.set(-.22,.35,0);
+  const l2=l1.clone(); l2.position.x=.22;
+  g.add(body,head,l1,l2,label(name)); g.traverse(o=>o.castShadow=true); g.legs=[l1,l2]; scene.add(g); return g;
+}
+// ---------- сеть ----------
+let me=null, myId=null, ws; const others=new Map(), coinMeshes=[];
+const addCoin=c=>{const m=new THREE.Mesh(new THREE.CylinderGeometry(.7,.7,.15,16),new THREE.MeshLambertMaterial({color:0xffd23a,emissive:0x664400}));m.rotation.x=Math.PI/2;m.position.set(c.x,1.2,c.z);scene.add(m);return m;};
+function log(t){const d=document.createElement('div');d.textContent=t;$('log').appendChild(d);setTimeout(()=>d.remove(),12000);}
+function connect(){
+  ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host);
+  ws.onopen=()=>{$('st').textContent='в сети';const n=prompt('Ваш ник:','Игрок')||'Игрок';ws.send(JSON.stringify({t:'join',name:n}));};
+  ws.onclose=()=>{$('st').textContent='нет связи';setTimeout(connect,2000);};
+  ws.onmessage=e=>{const m=JSON.parse(e.data);
+    if(m.t==='init'){myId=m.id;m.coins.forEach(c=>coinMeshes.push(addCoin(c)));
+      if(!me){me=makeChar(0xd9402f,'Вы');me.position.set(0,0,0);} m.players.forEach(p=>p.id!==myId&&spawn(p));}
+    else if(m.t==='join'){ if(m.id===myId)return; const o=others.get(m.id); if(o){o.g.remove(o.g.children[o.g.children.length-1]);o.g.add(label(m.name));} else spawn(m); }
+    else if(m.t==='leave'){const o=others.get(m.id);if(o){scene.remove(o.g);others.delete(m.id);}}
+    else if(m.t==='state'){$('online').textContent=m.online;m.p.forEach(([id,x,z,ry])=>{const o=others.get(id);if(o){o.tx=x;o.tz=z;o.try=ry;}});}
+    else if(m.t==='chat')log(m.name+': '+m.text);
+    else if(m.t==='coin'){coinMeshes[m.i].position.set(m.x,1.2,m.z);if(m.by===myId){$('money').textContent=m.money;}}
+    else if(m.t==='fix'&&me){me.position.set(m.x,0,m.z);}
+  };
+}
+function spawn(p){const g=makeChar(new THREE.Color().setHSL(Math.random(),.6,.5),p.name);g.position.set(p.x,0,p.z);others.set(p.id,{g,tx:p.x,tz:p.z,try:p.ry});}
+connect();
+// ---------- ввод ----------
+const keys={}; let yaw=0,pitch=.35,drag=false,joy={x:0,y:0};
+addEventListener('keydown',e=>{ if(document.activeElement===$('chat')){
+    if(e.key==='Enter'){const t=$('chat').value.trim();if(t)ws.send(JSON.stringify({t:'chat',text:t}));$('chat').value='';$('chat').style.display='none';$('chat').blur();} return;}
+  if(e.key==='Enter'){$('chat').style.display='block';$('chat').focus();e.preventDefault();return;} keys[e.code]=1;});
+addEventListener('keyup',e=>keys[e.code]=0);
+rend.domElement.addEventListener('pointerdown',()=>drag=true); addEventListener('pointerup',()=>drag=false);
+addEventListener('pointermove',e=>{if(drag&&e.target===rend.domElement){yaw-=e.movementX*.005;pitch=Math.max(.05,Math.min(1.2,pitch+e.movementY*.004));}});
+const jz=$('joy'),kn=$('knob');
+jz.addEventListener('pointermove',e=>{if(!(e.buttons||e.pointerType==='touch'))return;const r=jz.getBoundingClientRect();
+  let x=(e.clientX-r.left-55)/45,y=(e.clientY-r.top-55)/45;const l=Math.hypot(x,y);if(l>1){x/=l;y/=l;}joy={x,y};kn.style.transform=`translate(${x*35}px,${y*35}px)`;});
+const jr=()=>{joy={x:0,y:0};kn.style.transform='';};jz.addEventListener('pointerup',jr);jz.addEventListener('pointerleave',jr);
+addEventListener('resize',()=>{cam.aspect=innerWidth/innerHeight;cam.updateProjectionMatrix();rend.setSize(innerWidth,innerHeight);});
+// ---------- цикл ----------
+const clock=new THREE.Clock(); let sendT=0,walkT=0;
+function collide(p){ // выталкивание из зданий
+  for(const b of boxes){const dx=p.x-b.x,dz=p.z-b.z,ox=b.w+.5-Math.abs(dx),oz=b.d+.5-Math.abs(dz);
+    if(ox>0&&oz>0){ if(ox<oz)p.x+=Math.sign(dx)*ox; else p.z+=Math.sign(dz)*oz; }}
+  p.x=Math.max(-158,Math.min(158,p.x));p.z=Math.max(-158,Math.min(158,p.z));
+}
+function loop(){requestAnimationFrame(loop);const dt=Math.min(clock.getDelta(),.1);
+  if(me){
+    let f=(keys.KeyW?1:0)-(keys.KeyS?1:0)-joy.y, s=(keys.KeyD?1:0)-(keys.KeyA?1:0)+joy.x;
+    const l=Math.hypot(f,s); if(l>0){ f/=Math.max(l,1); s/=Math.max(l,1);
+      const sp=(keys.ShiftLeft?13:7)*dt, dx=-Math.sin(yaw), dz=-Math.cos(yaw);
+      me.position.x+=(dx*f+(-dz)*s)*sp; me.position.z+=(dz*f+dx*s)*sp;
+      me.rotation.y=Math.atan2(dx*f-dz*s,dz*f+dx*s); walkT+=dt*10;
+      me.legs[0].rotation.x=Math.sin(walkT)*.7; me.legs[1].rotation.x=-Math.sin(walkT)*.7; collide(me.position);}
+    sendT+=dt; if(sendT>1/15&&ws.readyState===1){sendT=0;ws.send(JSON.stringify({t:'move',x:me.position.x,z:me.position.z,ry:me.rotation.y}));}
+    const d=14; cam.position.set(me.position.x+Math.sin(yaw)*Math.cos(pitch)*d,2+Math.sin(pitch)*d,me.position.z+Math.cos(yaw)*Math.cos(pitch)*d);
+    cam.lookAt(me.position.x,1.8,me.position.z); sun.position.set(me.position.x+80,120,me.position.z+40); sun.target.position.copy(me.position);
+  }
+  others.forEach(o=>{const g=o.g,k=Math.min(1,dt*10),mv=Math.hypot(o.tx-g.position.x,o.tz-g.position.z)>.05;
+    g.position.x+=(o.tx-g.position.x)*k; g.position.z+=(o.tz-g.position.z)*k; g.rotation.y=o.try;
+    g.legs[0].rotation.x=mv?Math.sin(performance.now()/90)*.7:0; g.legs[1].rotation.x=-g.legs[0].rotation.x;});
+  coinMeshes.forEach(c=>c.rotation.z+=dt*3);
+  rend.render(scene,cam);}
+loop();
+</script></body></html>
